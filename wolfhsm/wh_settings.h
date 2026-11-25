@@ -438,7 +438,7 @@
     defined(WOLFSSL_HAVE_LMS) || defined(WOLFSSL_HAVE_MLKEM)
 #define WOLFHSM_CFG_SERVER_KEYCACHE_BIG_BUFSIZE 8192
 #else
-/* Sane default to hold ASN.1 RSA 4096 public+private key */
+/* Sane default to hold ASN.1 RSA 2048 public+private key */
 #define WOLFHSM_CFG_SERVER_KEYCACHE_BIG_BUFSIZE 1200
 #endif
 #endif

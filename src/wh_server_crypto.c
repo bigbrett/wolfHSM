@@ -322,6 +322,13 @@ static WC_MAYBE_UNUSED int _PortKeyResolveAny(whServerContext* ctx, int devId,
 /** Public server crypto functions */
 
 #ifndef NO_RSA
+/* Cache slot size the keystore uses for an RSA key */
+#if WOLFHSM_CFG_SERVER_KEYCACHE_BIG_COUNT > 0
+#define WH_SERVER_RSA_CACHE_SIZE WOLFHSM_CFG_SERVER_KEYCACHE_BIG_BUFSIZE
+#else
+#define WH_SERVER_RSA_CACHE_SIZE WOLFHSM_CFG_SERVER_KEYCACHE_BUFSIZE
+#endif
+
 #ifdef WOLFSSL_KEY_TO_DER
 int wh_Server_CacheImportRsaKey(whServerContext* ctx, RsaKey* key,
         whKeyId keyId, whNvmFlags flags, uint32_t label_len, uint8_t* label)
@@ -342,11 +349,7 @@ int wh_Server_CacheImportRsaKey(whServerContext* ctx, RsaKey* key,
     /* wc_RsaKeyToDer doesn't have a length check option so we need to just pass
      * the big key size if compiled */
     /* TODO: Change this to use an estimate of the DER size based on key len */
-    if(WOLFHSM_CFG_SERVER_KEYCACHE_BIG_COUNT > 0) {
-        max_size = WOLFHSM_CFG_SERVER_KEYCACHE_BIG_BUFSIZE;
-    } else {
-        max_size = WOLFHSM_CFG_SERVER_KEYCACHE_BUFSIZE;
-    }
+    max_size = WH_SERVER_RSA_CACHE_SIZE;
 
     /* get a free slot */
     ret = wh_Server_KeystoreGetCacheSlotChecked(ctx, keyId, max_size, &cacheBuf,
@@ -422,13 +425,18 @@ static int _CacheExportRsaKeyEnforce(whServerContext* ctx, whKeyId keyId,
 }
 
 #ifdef WOLFHSM_CFG_PORTKEY
-/* A by-value port key can be as large as the largest RSA key in the keystore */
-#if WOLFHSM_CFG_SERVER_KEYCACHE_BIG_COUNT > 0
-#define WH_SERVER_RSA_PORTKEY_MAX_DER_SIZE \
-    WOLFHSM_CFG_SERVER_KEYCACHE_BIG_BUFSIZE
-#else
-#define WH_SERVER_RSA_PORTKEY_MAX_DER_SIZE WOLFHSM_CFG_SERVER_KEYCACHE_BUFSIZE
-#endif
+/* Largest RSA private key DER the build supports, as PKCS#1 or PKCS#8: n and d
+ * up to RSA_MAX_SIZE bits, p, q, dP, dQ and u up to half that, and 128 bytes
+ * for e and the rest of the encoding */
+#define WH_SERVER_RSA_MAX_DER_SIZE \
+    ((2 * (RSA_MAX_SIZE / 8)) + (5 * (RSA_MAX_SIZE / 16)) + 128)
+
+/* A by-value port key can be as large as an RSA key the keystore can hold, but
+ * no larger than the largest RSA key the build supports */
+#define WH_SERVER_RSA_PORTKEY_MAX_DER_SIZE                   \
+    ((WH_SERVER_RSA_MAX_DER_SIZE < WH_SERVER_RSA_CACHE_SIZE) \
+         ? WH_SERVER_RSA_MAX_DER_SIZE                        \
+         : WH_SERVER_RSA_CACHE_SIZE)
 
 #define WH_SERVER_RSA_USAGE                                    \
     (WH_NVM_FLAGS_USAGE_ENCRYPT | WH_NVM_FLAGS_USAGE_DECRYPT | \
