@@ -4080,8 +4080,8 @@ int wh_Client_CertVerifyAcertDma(whClientContext* c, const void* cert,
  * KEYTYPE=WH_KEYTYPE_PORT: a key the port manages, which the server uses by
  * reference and never caches, stores in NVM or returns to a client. The port
  * decides what each number names. Port keys work in the operations that
- * support them, such as AES and CMAC requests and as key wrap KEKs; keystore
- * operations reject them with WH_ERROR_ACCESS.
+ * support them, such as AES, HMAC and ECDSA requests and as key wrap KEKs;
+ * keystore operations reject them with WH_ERROR_ACCESS.
  *
  * @note Requires the server to be built with WOLFHSM_CFG_PORTKEY. On a
  *       server without port key support the port key flag is

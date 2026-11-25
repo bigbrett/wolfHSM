@@ -53,6 +53,8 @@
 #ifndef WOLFHSM_CFG_NO_CRYPTO
 #define WOLFHSM_CFG_KEYWRAP
 #define WOLFHSM_CFG_PORTKEY
+/* Large enough to load an ECC key's DER into a port key */
+#define WOLFHSM_CFG_PORTKEY_MAX_KEY_SIZE 256
 #endif
 
 /* Test-only SHE key management APIs. Bypass authenticated update protocols. */

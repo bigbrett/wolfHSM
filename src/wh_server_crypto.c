@@ -254,6 +254,71 @@ static void _CryptoEvictKeyLocked(whServerContext* ctx, whKeyId keyId)
     } /* WH_SERVER_NVM_LOCK() */
 }
 
+/* Check that the client may use a port key for this request. A by-value key
+ * comes back as bytes in key and *inout_keyLen. Any other key comes back in
+ * *outPortKey, to pass to wolfCrypt by reference for the port to run. With
+ * devId INVALID_DEVID only a by-value key resolves */
+static WC_MAYBE_UNUSED int _PortKeyResolve(whServerContext* ctx, int devId,
+                                           whKeyId keyId, whNvmFlags usage,
+                                           whKeyId* outPortKey, uint8_t* key,
+                                           uint32_t* inout_keyLen)
+{
+#ifdef WOLFHSM_CFG_PORTKEY
+    uint16_t keyLen;
+    int      ret;
+
+    *outPortKey = WH_KEYID_ERASED;
+    if (ctx->portKey == NULL) {
+        return WH_ERROR_NOTFOUND;
+    }
+    keyLen =
+        (*inout_keyLen > UINT16_MAX) ? UINT16_MAX : (uint16_t)*inout_keyLen;
+    /* The server's device exports a by-value key, so it also runs with
+     * software affinity */
+    ret = wh_PortKey_Resolve(ctx->portKey, ctx->devId, keyId, usage, outPortKey,
+                             key, &keyLen);
+    if (ret == WH_ERROR_OK) {
+        *inout_keyLen = keyLen;
+        /* A key used by reference needs the port's crypto device */
+        if ((*outPortKey != WH_KEYID_ERASED) && (devId == INVALID_DEVID)) {
+            *outPortKey = WH_KEYID_ERASED;
+            ret         = WH_ERROR_NOTFOUND;
+        }
+    }
+    return ret;
+#else
+    /* Port keys are not built in */
+    (void)ctx;
+    (void)devId;
+    (void)keyId;
+    (void)usage;
+    (void)outPortKey;
+    (void)key;
+    (void)inout_keyLen;
+    return WH_ERROR_NOTIMPL;
+#endif
+}
+
+/* Same as _PortKeyResolve(), but the key needs only one of usages */
+static WC_MAYBE_UNUSED int _PortKeyResolveAny(whServerContext* ctx, int devId,
+                                              whKeyId keyId, whNvmFlags usages,
+                                              whKeyId* outPortKey, uint8_t* key,
+                                              uint32_t* inout_keyLen)
+{
+    whNvmFlags usage;
+    int        ret = WH_ERROR_USAGE;
+
+    *outPortKey = WH_KEYID_ERASED;
+    for (usage = 1; (usage != 0) && (ret == WH_ERROR_USAGE);
+         usage = (whNvmFlags)(usage << 1)) {
+        if ((usages & usage) != 0) {
+            ret = _PortKeyResolve(ctx, devId, keyId, usage, outPortKey, key,
+                                  inout_keyLen);
+        }
+    }
+    return ret;
+}
+
 /** Public server crypto functions */
 
 #ifndef NO_RSA
@@ -354,6 +419,70 @@ static int _CacheExportRsaKeyEnforce(whServerContext* ctx, whKeyId keyId,
         (void)WH_SERVER_NVM_UNLOCK(ctx);
     } /* WH_SERVER_NVM_LOCK() */
     return ret;
+}
+
+#ifdef WOLFHSM_CFG_PORTKEY
+/* A by-value port key can be as large as the largest RSA key in the keystore */
+#if WOLFHSM_CFG_SERVER_KEYCACHE_BIG_COUNT > 0
+#define WH_SERVER_RSA_PORTKEY_MAX_DER_SIZE \
+    WOLFHSM_CFG_SERVER_KEYCACHE_BIG_BUFSIZE
+#else
+#define WH_SERVER_RSA_PORTKEY_MAX_DER_SIZE WOLFHSM_CFG_SERVER_KEYCACHE_BUFSIZE
+#endif
+
+#define WH_SERVER_RSA_USAGE                                    \
+    (WH_NVM_FLAGS_USAGE_ENCRYPT | WH_NVM_FLAGS_USAGE_DECRYPT | \
+     WH_NVM_FLAGS_USAGE_SIGN | WH_NVM_FLAGS_USAGE_VERIFY)
+
+/* A by-reference key frees key and initializes it again with only the key
+ * reference. Not inlined, so only a port key request has the key buffer on its
+ * stack */
+static WC_NO_INLINE int _RsaPortKeyLoad(whServerContext* ctx, int devId,
+                                        whKeyId keyId, whNvmFlags requiredUsage,
+                                        RsaKey* key)
+{
+    uint8_t  der[WH_SERVER_RSA_PORTKEY_MAX_DER_SIZE];
+    uint32_t derSz   = sizeof(der);
+    whKeyId  portKey = WH_KEYID_ERASED;
+    int      ret;
+
+    /* A port key check needs a usage, so a request with none takes any RSA
+     * usage */
+    if (requiredUsage == WH_NVM_FLAGS_NONE) {
+        requiredUsage = WH_SERVER_RSA_USAGE;
+    }
+    ret = _PortKeyResolveAny(ctx, devId, keyId, requiredUsage, &portKey, der,
+                             &derSz);
+    if ((ret == WH_ERROR_OK) && (portKey != WH_KEYID_ERASED)) {
+        uint8_t ref[WH_PORTKEY_REF_SIZE];
+
+        ret = wh_PortKey_KeyIdToRef(portKey, ref, sizeof(ref));
+        if (ret == WH_ERROR_OK) {
+            wc_FreeRsaKey(key);
+            ret = wc_InitRsaKey_Id(key, ref, (int)sizeof(ref), NULL, devId);
+        }
+    }
+    else if (ret == WH_ERROR_OK) {
+        ret = wh_Crypto_RsaDeserializeKeyDer((uint16_t)derSz, der, key);
+    }
+    wc_ForceZero(der, sizeof(der));
+    return ret;
+}
+#endif /* WOLFHSM_CFG_PORTKEY */
+
+/* A by-reference port key initializes key again, so set key options after
+ * this call */
+static int _RsaKeyLoad(whServerContext* ctx, int devId, whKeyId keyId,
+                       whNvmFlags requiredUsage, RsaKey* key)
+{
+#ifdef WOLFHSM_CFG_PORTKEY
+    if (WH_KEYID_ISPORT(keyId)) {
+        return _RsaPortKeyLoad(ctx, devId, keyId, requiredUsage, key);
+    }
+#else
+    (void)devId;
+#endif
+    return _CacheExportRsaKeyEnforce(ctx, keyId, requiredUsage, key);
 }
 
 #if defined(WOLFSSL_KEY_GEN) && !defined(WOLFSSL_RSA_PUBLIC_ONLY)
@@ -548,7 +677,7 @@ static int _HandleRsaFunction(whServerContext* ctx, uint16_t magic, int devId,
     /* load the key from the keystore, enforcing the usage policy against the
      * same locked snapshot of the key that is exported */
     if (ret == 0) {
-        ret = _CacheExportRsaKeyEnforce(ctx, key_id, requiredUsage, rsa);
+        ret = _RsaKeyLoad(ctx, devId, key_id, requiredUsage, rsa);
         if (ret == WH_ERROR_USAGE) {
             /* Currently wolfCrypt doesn't have a way for crypto callbacks to
             distinguish if a low level RSA operation (like encrypt/decrypt) is
@@ -558,14 +687,14 @@ static int _HandleRsaFunction(whServerContext* ctx, uint16_t magic, int devId,
             if (op_type == RSA_PUBLIC_DECRYPT) {
                 /* Decrypt usage flag wasn't set so this might be a verify
                  * operation. Attempt to enforce against the verify flag */
-                ret = _CacheExportRsaKeyEnforce(ctx, key_id,
-                                                WH_NVM_FLAGS_USAGE_VERIFY, rsa);
+                ret = _RsaKeyLoad(ctx, devId, key_id, WH_NVM_FLAGS_USAGE_VERIFY,
+                                  rsa);
             }
             else if (op_type == RSA_PRIVATE_ENCRYPT) {
                 /* Encrypt usage flag wasn't set so this might be a sign
                  * operation. Attempt to enforce against the sign flag */
-                ret = _CacheExportRsaKeyEnforce(ctx, key_id,
-                                                WH_NVM_FLAGS_USAGE_SIGN, rsa);
+                ret = _RsaKeyLoad(ctx, devId, key_id, WH_NVM_FLAGS_USAGE_SIGN,
+                                  rsa);
             }
         }
         WH_DEBUG_SERVER_VERBOSE("CacheExportRsaKey keyid:%u, ret:%d\n", key_id,
@@ -628,7 +757,7 @@ static int _HandleRsaGetSize(whServerContext* ctx, uint16_t magic, int devId,
     ret = wc_InitRsaKey_ex(rsa, NULL, devId);
     /* load the key from the keystore (no usage requirement for size query) */
     if (ret == 0) {
-        ret = _CacheExportRsaKeyEnforce(ctx, key_id, WH_NVM_FLAGS_NONE, rsa);
+        ret = _RsaKeyLoad(ctx, devId, key_id, WH_NVM_FLAGS_NONE, rsa);
         /* get the size */
         if (ret == 0) {
             key_size = wc_RsaEncryptSize(rsa);
@@ -746,6 +875,60 @@ static int _EccKeyCacheExportEnforce(whServerContext* ctx, whKeyId keyId,
     } /* WH_SERVER_NVM_LOCK() */
     return ret;
 }
+
+#ifdef WOLFHSM_CFG_PORTKEY
+#define WH_SERVER_ECC_USAGE                                \
+    (WH_NVM_FLAGS_USAGE_SIGN | WH_NVM_FLAGS_USAGE_VERIFY | \
+     WH_NVM_FLAGS_USAGE_DERIVE)
+
+/* A by-value key is decoded like a keystore key. A by-reference key frees key
+ * and initializes it again with only the key reference */
+static int _EccPortKeyLoad(whServerContext* ctx, int devId, whKeyId keyId,
+                           whNvmFlags requiredUsage, ecc_key* key)
+{
+    uint8_t  der[ECC_BUFSIZE];
+    uint32_t derSz   = sizeof(der);
+    whKeyId  portKey = WH_KEYID_ERASED;
+    int      ret;
+
+    /* A port key check needs a usage, so a request with none takes any ECC
+     * usage */
+    if (requiredUsage == WH_NVM_FLAGS_NONE) {
+        requiredUsage = WH_SERVER_ECC_USAGE;
+    }
+    ret = _PortKeyResolveAny(ctx, devId, keyId, requiredUsage, &portKey, der,
+                             &derSz);
+    if ((ret == WH_ERROR_OK) && (portKey != WH_KEYID_ERASED)) {
+        uint8_t ref[WH_PORTKEY_REF_SIZE];
+
+        ret = wh_PortKey_KeyIdToRef(portKey, ref, sizeof(ref));
+        if (ret == WH_ERROR_OK) {
+            wc_ecc_free(key);
+            ret = wc_ecc_init_id(key, ref, (int)sizeof(ref), NULL, devId);
+        }
+    }
+    else if (ret == WH_ERROR_OK) {
+        ret = wh_Crypto_EccDeserializeKeyDer(der, (uint16_t)derSz, key);
+    }
+    wc_ForceZero(der, sizeof(der));
+    return ret;
+}
+#endif /* WOLFHSM_CFG_PORTKEY */
+
+/* A by-reference port key initializes key again, so set key options after
+ * this call */
+static int _EccKeyLoad(whServerContext* ctx, int devId, whKeyId keyId,
+                       whNvmFlags requiredUsage, ecc_key* key)
+{
+#ifdef WOLFHSM_CFG_PORTKEY
+    if (WH_KEYID_ISPORT(keyId)) {
+        return _EccPortKeyLoad(ctx, devId, keyId, requiredUsage, key);
+    }
+#else
+    (void)devId;
+#endif
+    return _EccKeyCacheExportEnforce(ctx, keyId, requiredUsage, key);
+}
 #endif /* HAVE_ECC */
 
 #ifdef HAVE_ED25519
@@ -834,6 +1017,57 @@ static int _CacheExportEd25519KeyEnforce(whServerContext* ctx, whKeyId keyId,
         (void)WH_SERVER_NVM_UNLOCK(ctx);
     } /* WH_SERVER_NVM_LOCK() */
     return ret;
+}
+
+#ifdef WOLFHSM_CFG_PORTKEY
+/* A by-value key is decoded like a keystore key. A by-reference key frees key
+ * and initializes it again with only the key reference */
+static int _Ed25519PortKeyLoad(whServerContext* ctx, int devId, whKeyId keyId,
+                               whNvmFlags requiredUsage, ed25519_key* key)
+{
+    /* Same size as wh_Server_CacheImportEd25519Key() gives a keystore key */
+    uint8_t  der[128];
+    uint32_t derSz   = sizeof(der);
+    whKeyId  portKey = WH_KEYID_ERASED;
+    int      ret;
+
+    ret = _PortKeyResolve(ctx, devId, keyId, requiredUsage, &portKey, der,
+                          &derSz);
+    if ((ret == WH_ERROR_OK) && (portKey != WH_KEYID_ERASED)) {
+#ifdef ED25519_MAX_ID_LEN
+        uint8_t ref[WH_PORTKEY_REF_SIZE];
+
+        ret = wh_PortKey_KeyIdToRef(portKey, ref, sizeof(ref));
+        if (ret == WH_ERROR_OK) {
+            wc_ed25519_free(key);
+            ret = wc_ed25519_init_id(key, ref, (int)sizeof(ref), NULL, devId);
+        }
+#else
+        /* This wolfCrypt version has no Ed25519 key reference */
+        ret = WH_ERROR_NOTIMPL;
+#endif
+    }
+    else if (ret == WH_ERROR_OK) {
+        ret = wh_Crypto_Ed25519DeserializeKeyDer(der, (uint16_t)derSz, key);
+    }
+    wc_ForceZero(der, sizeof(der));
+    return ret;
+}
+#endif /* WOLFHSM_CFG_PORTKEY */
+
+/* A by-reference port key initializes key again, so set key options after
+ * this call */
+static int _Ed25519KeyLoad(whServerContext* ctx, int devId, whKeyId keyId,
+                           whNvmFlags requiredUsage, ed25519_key* key)
+{
+#ifdef WOLFHSM_CFG_PORTKEY
+    if (WH_KEYID_ISPORT(keyId)) {
+        return _Ed25519PortKeyLoad(ctx, devId, keyId, requiredUsage, key);
+    }
+#else
+    (void)devId;
+#endif
+    return _CacheExportEd25519KeyEnforce(ctx, keyId, requiredUsage, key);
 }
 #endif /* HAVE_ED25519 */
 
@@ -931,6 +1165,42 @@ static int _CacheExportCurve25519KeyEnforce(whServerContext* server,
         (void)WH_SERVER_NVM_UNLOCK(server);
     } /* WH_SERVER_NVM_LOCK() */
     return ret;
+}
+
+#ifdef WOLFHSM_CFG_PORTKEY
+/* A Curve25519 key cannot hold a key reference, so only a by-value port key
+ * works */
+static int _Curve25519PortKeyLoad(whServerContext* server, whKeyId keyId,
+                                  whNvmFlags requiredUsage, curve25519_key* key)
+{
+    uint8_t  der[CURVE25519_MAX_KEY_TO_DER_SZ];
+    uint32_t derSz   = sizeof(der);
+    whKeyId  portKey = WH_KEYID_ERASED;
+    int      ret;
+
+    /* A port key check needs a usage, and a Curve25519 key only derives */
+    if (requiredUsage == WH_NVM_FLAGS_NONE) {
+        requiredUsage = WH_NVM_FLAGS_USAGE_DERIVE;
+    }
+    ret = _PortKeyResolve(server, INVALID_DEVID, keyId, requiredUsage, &portKey,
+                          der, &derSz);
+    if (ret == WH_ERROR_OK) {
+        ret = wh_Crypto_Curve25519DeserializeKey(der, (uint16_t)derSz, key);
+    }
+    wc_ForceZero(der, sizeof(der));
+    return ret;
+}
+#endif /* WOLFHSM_CFG_PORTKEY */
+
+static int _Curve25519KeyLoad(whServerContext* server, whKeyId keyId,
+                              whNvmFlags requiredUsage, curve25519_key* key)
+{
+#ifdef WOLFHSM_CFG_PORTKEY
+    if (WH_KEYID_ISPORT(keyId)) {
+        return _Curve25519PortKeyLoad(server, keyId, requiredUsage, key);
+    }
+#endif
+    return _CacheExportCurve25519KeyEnforce(server, keyId, requiredUsage, key);
 }
 #endif /* HAVE_CURVE25519 */
 
@@ -1035,6 +1305,54 @@ static int _MlDsaKeyCacheExportEnforce(whServerContext* ctx, whKeyId keyId,
     } /* WH_SERVER_NVM_LOCK() */
     return ret;
 }
+
+#ifdef WOLFHSM_CFG_PORTKEY
+/* A by-reference key frees key and initializes it again with only the key
+ * reference. Not inlined, so only a port key request has the key buffer on its
+ * stack */
+static WC_NO_INLINE int _MlDsaPortKeyLoad(whServerContext* ctx, int devId,
+                                          whKeyId      keyId,
+                                          whNvmFlags   requiredUsage,
+                                          wc_MlDsaKey* key)
+{
+    uint8_t  der[WH_SERVER_MLDSA_MAX_CACHE_DER_SIZE];
+    uint32_t derSz   = sizeof(der);
+    whKeyId  portKey = WH_KEYID_ERASED;
+    int      ret;
+
+    ret = _PortKeyResolve(ctx, devId, keyId, requiredUsage, &portKey, der,
+                          &derSz);
+    if ((ret == WH_ERROR_OK) && (portKey != WH_KEYID_ERASED)) {
+        uint8_t ref[WH_PORTKEY_REF_SIZE];
+
+        ret = wh_PortKey_KeyIdToRef(portKey, ref, sizeof(ref));
+        if (ret == WH_ERROR_OK) {
+            wc_MlDsaKey_Free(key);
+            ret = wc_MlDsaKey_InitId(key, ref, (int)sizeof(ref), NULL, devId);
+        }
+    }
+    else if (ret == WH_ERROR_OK) {
+        ret = wh_Crypto_MlDsaDeserializeKeyDer(der, (uint16_t)derSz, key);
+    }
+    wc_ForceZero(der, sizeof(der));
+    return ret;
+}
+#endif /* WOLFHSM_CFG_PORTKEY */
+
+/* A by-reference port key initializes key again, so set key options after
+ * this call */
+static int _MlDsaKeyLoad(whServerContext* ctx, int devId, whKeyId keyId,
+                         whNvmFlags requiredUsage, wc_MlDsaKey* key)
+{
+#ifdef WOLFHSM_CFG_PORTKEY
+    if (WH_KEYID_ISPORT(keyId)) {
+        return _MlDsaPortKeyLoad(ctx, devId, keyId, requiredUsage, key);
+    }
+#else
+    (void)devId;
+#endif
+    return _MlDsaKeyCacheExportEnforce(ctx, keyId, requiredUsage, key);
+}
 #endif /* WOLFSSL_HAVE_MLDSA */
 
 #ifdef WOLFSSL_HAVE_MLKEM
@@ -1125,6 +1443,56 @@ static int _MlKemKeyCacheExportEnforce(whServerContext* ctx, whKeyId keyId,
         (void)WH_SERVER_NVM_UNLOCK(ctx);
     } /* WH_SERVER_NVM_LOCK() */
     return ret;
+}
+
+#ifdef WOLFHSM_CFG_PORTKEY
+/* A by-reference key frees key and initializes it again at the same level with
+ * only the key reference. Not inlined, so only a port key request has the key
+ * buffer on its stack */
+static WC_NO_INLINE int _MlKemPortKeyLoad(whServerContext* ctx, int devId,
+                                          whKeyId    keyId,
+                                          whNvmFlags requiredUsage,
+                                          MlKemKey*  key)
+{
+    uint8_t  keyBuf[WC_ML_KEM_MAX_PRIVATE_KEY_SIZE];
+    uint32_t keySz   = sizeof(keyBuf);
+    whKeyId  portKey = WH_KEYID_ERASED;
+    int      ret;
+
+    ret = _PortKeyResolve(ctx, devId, keyId, requiredUsage, &portKey, keyBuf,
+                          &keySz);
+    if ((ret == WH_ERROR_OK) && (portKey != WH_KEYID_ERASED)) {
+        uint8_t ref[WH_PORTKEY_REF_SIZE];
+        int     level = key->type;
+
+        ret = wh_PortKey_KeyIdToRef(portKey, ref, sizeof(ref));
+        if (ret == WH_ERROR_OK) {
+            wc_MlKemKey_Free(key);
+            ret = wc_MlKemKey_Init_Id(key, level, ref, (int)sizeof(ref), NULL,
+                                      devId);
+        }
+    }
+    else if (ret == WH_ERROR_OK) {
+        ret = wh_Crypto_MlKemDeserializeKey(keyBuf, (uint16_t)keySz, key);
+    }
+    wc_ForceZero(keyBuf, sizeof(keyBuf));
+    return ret;
+}
+#endif /* WOLFHSM_CFG_PORTKEY */
+
+/* A by-reference port key initializes key again, so set key options after
+ * this call */
+static int _MlKemKeyLoad(whServerContext* ctx, int devId, whKeyId keyId,
+                         whNvmFlags requiredUsage, MlKemKey* key)
+{
+#ifdef WOLFHSM_CFG_PORTKEY
+    if (WH_KEYID_ISPORT(keyId)) {
+        return _MlKemPortKeyLoad(ctx, devId, keyId, requiredUsage, key);
+    }
+#else
+    (void)devId;
+#endif
+    return _MlKemKeyCacheExportEnforce(ctx, keyId, requiredUsage, key);
 }
 #endif /* WOLFSSL_HAVE_MLKEM */
 
@@ -1572,18 +1940,19 @@ static int _HandleEccSharedSecret(whServerContext* ctx, uint16_t magic,
     if (ret == 0) {
         ret = wc_ecc_init_ex(prv_key, NULL, devId);
         if (ret == 0) {
-            /* set rng */
-            ret = wc_ecc_set_rng(prv_key, ctx->crypto->rng);
-            if (ret == 0) {
-                /* load the private key, enforcing the derive usage policy
-                 * against the same locked snapshot that is exported */
-                ret = _EccKeyCacheExportEnforce(
-                    ctx, prv_key_id, WH_NVM_FLAGS_USAGE_DERIVE, prv_key);
-                if (ret == WH_ERROR_OK) {
-                    /* load the public key (no usage requirement) */
-                    ret = _EccKeyCacheExportEnforce(ctx, pub_key_id,
-                                                    WH_NVM_FLAGS_NONE, pub_key);
-                }
+            /* load the private key, enforcing the derive usage policy
+             * against the same locked snapshot that is exported */
+            ret = _EccKeyLoad(ctx, devId, prv_key_id, WH_NVM_FLAGS_USAGE_DERIVE,
+                              prv_key);
+            if (ret == WH_ERROR_OK) {
+                /* load the public key (no usage requirement). The point comes
+                 * from the key bytes, so a port key must be a by-value key */
+                ret = _EccKeyLoad(ctx, INVALID_DEVID, pub_key_id,
+                                  WH_NVM_FLAGS_NONE, pub_key);
+            }
+            if (ret == WH_ERROR_OK) {
+                /* set rng after the load, which can initialize the key again */
+                ret = wc_ecc_set_rng(prv_key, ctx->crypto->rng);
             }
             if (ret == WH_ERROR_OK) {
                 /* make shared secret */
@@ -1707,8 +2076,7 @@ static int _HandleEccSign(whServerContext* ctx, uint16_t magic, int devId,
     if (ret == 0) {
         /* load the private key, enforcing the sign usage policy against the
          * same locked snapshot that is exported */
-        ret = _EccKeyCacheExportEnforce(ctx, key_id, WH_NVM_FLAGS_USAGE_SIGN,
-                                        key);
+        ret = _EccKeyLoad(ctx, devId, key_id, WH_NVM_FLAGS_USAGE_SIGN, key);
         if (ret == WH_ERROR_OK) {
             WH_DEBUG_SERVER_VERBOSE("EccSign: key_id=%x, in_len=%u, res_len=%u, ret=%d\n",
                 key_id, (unsigned)in_len, (unsigned)res_len, ret);
@@ -1795,8 +2163,7 @@ static int _HandleEccVerify(whServerContext* ctx, uint16_t magic, int devId,
     if (ret == 0) {
         /* load the public key, enforcing the verify usage policy against the
          * same locked snapshot that is exported */
-        ret = _EccKeyCacheExportEnforce(ctx, key_id, WH_NVM_FLAGS_USAGE_VERIFY,
-                                        key);
+        ret = _EccKeyLoad(ctx, devId, key_id, WH_NVM_FLAGS_USAGE_VERIFY, key);
         if (ret == WH_ERROR_OK) {
             /* verify the signature */
             ret = wc_ecc_verify_hash(req_sig, sig_len, req_hash, hash_len,
@@ -1878,8 +2245,15 @@ static int _HandleEccMakePub(whServerContext* ctx, uint16_t magic, int devId,
      * The private scalar is used solely to derive the public point. */
     ret = wc_ecc_init_ex(key, NULL, devId);
     if (ret == 0) {
-        /* load the private key */
-        ret = wh_Server_EccKeyCacheExport(ctx, key_id, key);
+        /* load the private key. The public point comes from the key bytes,
+         * so a port key must be a by-value key */
+        if (WH_KEYID_ISPORT(key_id)) {
+            ret =
+                _EccKeyLoad(ctx, INVALID_DEVID, key_id, WH_NVM_FLAGS_NONE, key);
+        }
+        else {
+            ret = wh_Server_EccKeyCacheExport(ctx, key_id, key);
+        }
         if (ret == WH_ERROR_OK) {
             /* Always derive Q = d*G rather than returning whatever public point
              * the cached key happens to carry, so the result cannot be steered
@@ -1960,8 +2334,15 @@ static int _HandleEccCheckPubKey(whServerContext* ctx, uint16_t magic,
     /* no need to enforce flags for pub key operation */
     ret = wc_ecc_init_ex(key, NULL, devId);
     if (ret == 0) {
-        /* load the key to validate */
-        ret = wh_Server_EccKeyCacheExport(ctx, key_id, key);
+        /* load the key to validate. The check uses the key bytes, so a port
+         * key must be a by-value key */
+        if (WH_KEYID_ISPORT(key_id)) {
+            ret =
+                _EccKeyLoad(ctx, INVALID_DEVID, key_id, WH_NVM_FLAGS_NONE, key);
+        }
+        else {
+            ret = wh_Server_EccKeyCacheExport(ctx, key_id, key);
+        }
         if (ret == WH_ERROR_OK) {
             /* A private-only key has no point to validate yet. Unlike make-pub
              * we derive only when one is missing: validating a key means
@@ -2157,6 +2538,23 @@ WH_UTILS_STATIC_ASSERT(
 #endif /* HAVE_ECC */
 #endif /* HAVE_HKDF || HAVE_CMAC_KDF */
 
+#if defined(HAVE_HKDF) || defined(HAVE_CMAC_KDF)
+/* A KDF uses the key bytes, so a port key must be a by-value key */
+static int _KdfKeyRead(whServerContext* ctx, whKeyId keyId, uint8_t* out,
+                       uint32_t* inout_len)
+{
+    if (WH_KEYID_ISPORT(keyId)) {
+        whKeyId portKey = WH_KEYID_ERASED;
+
+        return _PortKeyResolve(ctx, INVALID_DEVID, keyId,
+                               WH_NVM_FLAGS_USAGE_DERIVE, &portKey, out,
+                               inout_len);
+    }
+    return wh_Server_KeystoreReadKeyEnforce(
+        ctx, keyId, WH_NVM_FLAGS_USAGE_DERIVE, NULL, out, inout_len);
+}
+#endif /* HAVE_HKDF || HAVE_CMAC_KDF */
+
 #ifdef HAVE_HKDF
 static int _HandleHkdf(whServerContext* ctx, uint16_t magic, int devId,
                        const void* cryptoDataIn, uint16_t inSize,
@@ -2212,8 +2610,7 @@ static int _HandleHkdf(whServerContext* ctx, uint16_t magic, int devId,
     const uint8_t* info = salt + saltSz;
 
     /* Buffer for cached key if needed */
-    uint8_t       cachedKeyBuf[WOLFHSM_CFG_SERVER_KDF_MAX_KEY_SIZE];
-    whNvmMetadata cachedKeyMeta[1];
+    uint8_t cachedKeyBuf[WOLFHSM_CFG_SERVER_KDF_MAX_KEY_SIZE];
 
     /* Get pointer to where output data would be stored (after response struct).
      * Declared before the first goto so no jump skips an initialization. */
@@ -2227,15 +2624,13 @@ static int _HandleHkdf(whServerContext* ctx, uint16_t magic, int devId,
         /* Copy the IKM out, enforcing the derive usage policy against the
          * same locked snapshot; see the KDF input bound above _HandleHkdf() */
         uint32_t cachedKeyLen = sizeof(cachedKeyBuf);
-        ret                   = wh_Server_KeystoreReadKeyEnforce(
-            ctx, keyIdIn, WH_NVM_FLAGS_USAGE_DERIVE, cachedKeyMeta,
-            cachedKeyBuf, &cachedKeyLen);
+        ret = _KdfKeyRead(ctx, keyIdIn, cachedKeyBuf, &cachedKeyLen);
         if (ret != WH_ERROR_OK) {
             goto cleanup;
         }
         /* Update inKey pointer and size to use cached key */
         inKey   = cachedKeyBuf;
-        inKeySz = cachedKeyMeta->len;
+        inKeySz = cachedKeyLen;
     }
 
     /* Check if output size is valid */
@@ -2354,10 +2749,8 @@ static int _HandleCmacKdf(whServerContext* ctx, uint16_t magic, int devId,
     const uint8_t* fixedInfo = z + zSz;
 
     /* The salt is a CMAC key, so wolfCrypt accepts only an AES key size here */
-    uint8_t       cachedSaltBuf[AES_256_KEY_SIZE];
-    whNvmMetadata cachedSaltMeta[1];
-    uint8_t       cachedZBuf[WOLFHSM_CFG_SERVER_KDF_MAX_KEY_SIZE];
-    whNvmMetadata cachedZMeta[1];
+    uint8_t cachedSaltBuf[AES_256_KEY_SIZE];
+    uint8_t cachedZBuf[WOLFHSM_CFG_SERVER_KDF_MAX_KEY_SIZE];
 
     /* Declared before the first goto so no jump skips an initialization */
     uint8_t* out =
@@ -2374,14 +2767,12 @@ static int _HandleCmacKdf(whServerContext* ctx, uint16_t magic, int devId,
          * same locked snapshot. An oversize salt now fails NOSPACE here
          * rather than BAD_FUNC_ARG in wc_KDA_KDF_twostep_cmac() */
         uint32_t cachedSaltLen = sizeof(cachedSaltBuf);
-        ret                    = wh_Server_KeystoreReadKeyEnforce(
-            ctx, saltKeyId, WH_NVM_FLAGS_USAGE_DERIVE, cachedSaltMeta,
-            cachedSaltBuf, &cachedSaltLen);
+        ret = _KdfKeyRead(ctx, saltKeyId, cachedSaltBuf, &cachedSaltLen);
         if (ret != WH_ERROR_OK) {
             goto cleanup;
         }
         salt   = cachedSaltBuf;
-        saltSz = cachedSaltMeta->len;
+        saltSz = cachedSaltLen;
     }
 
     if (zSz == 0) {
@@ -2392,14 +2783,12 @@ static int _HandleCmacKdf(whServerContext* ctx, uint16_t magic, int devId,
         /* Copy Z out, enforcing the derive usage policy against the same
          * locked snapshot; see the KDF input bound above _HandleHkdf() */
         uint32_t cachedZLen = sizeof(cachedZBuf);
-        ret                 = wh_Server_KeystoreReadKeyEnforce(
-            ctx, zKeyId, WH_NVM_FLAGS_USAGE_DERIVE, cachedZMeta, cachedZBuf,
-            &cachedZLen);
+        ret                 = _KdfKeyRead(ctx, zKeyId, cachedZBuf, &cachedZLen);
         if (ret != WH_ERROR_OK) {
             goto cleanup;
         }
         z   = cachedZBuf;
-        zSz = cachedZMeta->len;
+        zSz = cachedZLen;
     }
 
     if ((salt == NULL) || (z == NULL) || (outSz == 0)) {
@@ -2628,12 +3017,12 @@ static int _HandleCurve25519SharedSecret(whServerContext* ctx, uint16_t magic,
             if (ret == 0) {
                 /* load the private key, enforcing the derive usage policy
                  * against the same locked snapshot that is exported */
-                ret = _CacheExportCurve25519KeyEnforce(
-                    ctx, prv_key_id, WH_NVM_FLAGS_USAGE_DERIVE, priv);
+                ret = _Curve25519KeyLoad(ctx, prv_key_id,
+                                         WH_NVM_FLAGS_USAGE_DERIVE, priv);
                 if (ret == WH_ERROR_OK) {
                     /* load the public key (no usage requirement) */
-                    ret = _CacheExportCurve25519KeyEnforce(
-                        ctx, pub_key_id, WH_NVM_FLAGS_NONE, pub);
+                    ret = _Curve25519KeyLoad(ctx, pub_key_id, WH_NVM_FLAGS_NONE,
+                                             pub);
                 }
             }
             if (ret == 0) {
@@ -2863,8 +3252,7 @@ static int _HandleEd25519Sign(whServerContext* ctx, uint16_t magic, int devId,
     if (ret == 0) {
         /* load the private key, enforcing the sign usage policy against the
          * same locked snapshot that is exported */
-        ret = _CacheExportEd25519KeyEnforce(ctx, key_id,
-                                            WH_NVM_FLAGS_USAGE_SIGN, key);
+        ret = _Ed25519KeyLoad(ctx, devId, key_id, WH_NVM_FLAGS_USAGE_SIGN, key);
         if (ret == WH_ERROR_OK) {
             ret = wc_ed25519_sign_msg_ex(req_msg, msg_len, sig, &sig_len, key,
                                          (byte)req.type, req_ctx,
@@ -2955,8 +3343,8 @@ static int _HandleEd25519Verify(whServerContext* ctx, uint16_t magic, int devId,
     if (ret == 0) {
         /* load the public key, enforcing the verify usage policy against the
          * same locked snapshot that is exported */
-        ret = _CacheExportEd25519KeyEnforce(ctx, key_id,
-                                            WH_NVM_FLAGS_USAGE_VERIFY, key);
+        ret =
+            _Ed25519KeyLoad(ctx, devId, key_id, WH_NVM_FLAGS_USAGE_VERIFY, key);
         if (ret == WH_ERROR_OK) {
             ret = wc_ed25519_verify_msg_ex(req_sig, sig_len, req_msg, msg_len,
                                            &result, key, (byte)req.type,
@@ -3045,8 +3433,8 @@ static int _HandleEd25519SignDma(whServerContext* ctx, uint16_t magic,
         if (ret == 0) {
             /* load the private key, enforcing the sign usage policy against
              * the same locked snapshot that is exported */
-            ret = _CacheExportEd25519KeyEnforce(ctx, key_id,
-                                                WH_NVM_FLAGS_USAGE_SIGN, key);
+            ret = _Ed25519KeyLoad(ctx, devId, key_id, WH_NVM_FLAGS_USAGE_SIGN,
+                                  key);
             if (ret == WH_ERROR_OK) {
                 ret = wc_ed25519_sign_msg_ex(msgAddr, req.msg.sz, sigAddr,
                                              &sigLen, key, (byte)req.type,
@@ -3147,8 +3535,8 @@ static int _HandleEd25519VerifyDma(whServerContext* ctx, uint16_t magic,
         if (ret == 0) {
             /* load the public key, enforcing the verify usage policy against
              * the same locked snapshot that is exported */
-            ret = _CacheExportEd25519KeyEnforce(ctx, key_id,
-                                                WH_NVM_FLAGS_USAGE_VERIFY, key);
+            ret = _Ed25519KeyLoad(ctx, devId, key_id, WH_NVM_FLAGS_USAGE_VERIFY,
+                                  key);
             if (ret == WH_ERROR_OK) {
                 int verified = 0;
                 ret          = wc_ed25519_verify_msg_ex(
@@ -3186,49 +3574,6 @@ static int _HandleEd25519VerifyDma(whServerContext* ctx, uint16_t magic,
 #endif /* HAVE_ED25519 */
 
 #ifndef NO_AES
-/* Check that the client may use a port key for this request. A by-value key
- * comes back as bytes in key and *inout_keyLen. Any other key comes back in
- * *outPortKey, to pass to wolfCrypt by reference for the port to run */
-static int _PortKeyResolve(whServerContext* ctx, int devId, whKeyId keyId,
-                           whNvmFlags usage, whKeyId* outPortKey, uint8_t* key,
-                           uint32_t* inout_keyLen)
-{
-#ifdef WOLFHSM_CFG_PORTKEY
-    uint16_t keyLen;
-    int      ret;
-
-    *outPortKey = WH_KEYID_ERASED;
-    if (ctx->portKey == NULL) {
-        return WH_ERROR_NOTFOUND;
-    }
-    keyLen =
-        (*inout_keyLen > UINT16_MAX) ? UINT16_MAX : (uint16_t)*inout_keyLen;
-    /* The server's device exports a by-value key, so it also runs with
-     * software affinity */
-    ret = wh_PortKey_Resolve(ctx->portKey, ctx->devId, keyId, usage, outPortKey,
-                             key, &keyLen);
-    if (ret == WH_ERROR_OK) {
-        *inout_keyLen = keyLen;
-        /* A key used by reference needs the port's crypto device */
-        if ((*outPortKey != WH_KEYID_ERASED) && (devId == INVALID_DEVID)) {
-            *outPortKey = WH_KEYID_ERASED;
-            ret         = WH_ERROR_NOTFOUND;
-        }
-    }
-    return ret;
-#else
-    /* Port keys are not built in */
-    (void)ctx;
-    (void)devId;
-    (void)keyId;
-    (void)usage;
-    (void)outPortKey;
-    (void)key;
-    (void)inout_keyLen;
-    return WH_ERROR_NOTIMPL;
-#endif
-}
-
 #if defined(WOLFSSL_AES_COUNTER) || defined(HAVE_AES_ECB) || \
     defined(HAVE_AES_CBC) || defined(HAVE_AESGCM)
 /* Init aes for a request. A port key goes to wolfCrypt by reference: no
@@ -4952,13 +5297,17 @@ static int _HandleCmac(whServerContext* ctx, uint16_t magic, int devId,
 
 /* The returned key points into the request for an inline key, or into keyBuf
  * for a key read by ID. keyBuf must hold WOLFHSM_CFG_SERVER_HMAC_MAX_KEY_SIZE
- * bytes. */
-static int _HmacResolveKey(whServerContext* ctx, const uint8_t* requestKey,
-                           uint32_t requestKeySz, whKeyId clientKeyId,
-                           uint8_t* keyBuf, const uint8_t** outKey,
-                           uint32_t* outKeyLen)
+ * bytes. A by-reference port key is returned in *outPortKey instead, with no
+ * key bytes. */
+static int _HmacResolveKey(whServerContext* ctx, int devId,
+                           const uint8_t* requestKey, uint32_t requestKeySz,
+                           whKeyId clientKeyId, uint8_t* keyBuf,
+                           const uint8_t** outKey, uint32_t* outKeyLen,
+                           whKeyId* outPortKey)
 {
     int ret = WH_ERROR_OK;
+
+    *outPortKey = WH_KEYID_ERASED;
 
     if (requestKeySz != 0) {
         *outKey    = requestKey;
@@ -4971,9 +5320,15 @@ static int _HmacResolveKey(whServerContext* ctx, const uint8_t* requestKey,
 
         /* The request returns the MAC to the client, so the key must have
          * sign usage. Verify usage is not sufficient. */
-        ret = wh_Server_KeystoreReadKeyEnforce(
-            ctx, keyId, WH_NVM_FLAGS_USAGE_SIGN, NULL, keyBuf, &keyLen);
-        if (ret == WH_ERROR_OK) {
+        if (WH_KEYID_ISPORT(keyId)) {
+            ret = _PortKeyResolve(ctx, devId, keyId, WH_NVM_FLAGS_USAGE_SIGN,
+                                  outPortKey, keyBuf, &keyLen);
+        }
+        else {
+            ret = wh_Server_KeystoreReadKeyEnforce(
+                ctx, keyId, WH_NVM_FLAGS_USAGE_SIGN, NULL, keyBuf, &keyLen);
+        }
+        if ((ret == WH_ERROR_OK) && (*outPortKey == WH_KEYID_ERASED)) {
             *outKey    = keyBuf;
             *outKeyLen = keyLen;
         }
@@ -4984,6 +5339,38 @@ static int _HmacResolveKey(whServerContext* ctx, const uint8_t* requestKey,
     }
 
     return ret;
+}
+
+static int _HmacGenerate(Hmac* hmac, int hashType, uint8_t* mac, word32* macLen,
+                         const uint8_t* in, word32 inSz, const uint8_t* key,
+                         uint32_t keyLen, whKeyId portKey, int devId)
+{
+#ifdef WOLFHSM_CFG_PORTKEY
+    if (portKey != WH_KEYID_ERASED) {
+        uint8_t ref[WH_PORTKEY_REF_SIZE];
+        int     ret;
+
+        ret = wh_PortKey_KeyIdToRef(portKey, ref, sizeof(ref));
+        if (ret == WH_ERROR_OK) {
+            ret = wc_HmacInit_Id(hmac, ref, (int)sizeof(ref), NULL, devId);
+        }
+        if (ret == 0) {
+            /* With no key bytes, the port must compute the MAC or the request
+             * fails */
+            ret = wc_HmacGenerate_ex(hmac, hashType, mac, macLen, in, inSz,
+                                     NULL, 0, NULL, devId);
+            wc_HmacFree(hmac);
+        }
+        return ret;
+    }
+#else
+    (void)portKey;
+#endif
+    /* wolfCrypt passes hmac to the port before initializing it. Zero it so no
+     * stale key reference gets through */
+    memset(hmac, 0, sizeof(*hmac));
+    return wc_HmacGenerate_ex(hmac, hashType, mac, macLen, in, inSz, key,
+                              (word32)keyLen, NULL, devId);
 }
 
 static int _HandleHmac(whServerContext* ctx, uint16_t magic, int devId,
@@ -5003,6 +5390,7 @@ static int _HandleHmac(whServerContext* ctx, uint16_t magic, int devId,
     uint8_t mac[WC_MAX_DIGEST_SIZE];
     word32  macLen = sizeof(mac);
     Hmac    hmac[1];
+    whKeyId portKey = WH_KEYID_ERASED;
 
     if (inSize < sizeof(whMessageCrypto_HmacRequest)) {
         return WH_ERROR_BADARGS;
@@ -5030,12 +5418,12 @@ static int _HandleHmac(whServerContext* ctx, uint16_t magic, int devId,
                             (int)req.hashType, (int)req.inSz, (int)req.keySz,
                             req.keyId);
 
-    ret = _HmacResolveKey(ctx, in + req.inSz, req.keySz, req.keyId, keyBuf,
-                          &key, &keyLen);
+    ret = _HmacResolveKey(ctx, devId, in + req.inSz, req.keySz, req.keyId,
+                          keyBuf, &key, &keyLen, &portKey);
 
     if (ret == WH_ERROR_OK) {
-        ret = wc_HmacGenerate_ex(hmac, (int)req.hashType, mac, &macLen, in,
-                                 req.inSz, key, keyLen, NULL, devId);
+        ret = _HmacGenerate(hmac, (int)req.hashType, mac, &macLen, in, req.inSz,
+                            key, keyLen, portKey, devId);
     }
 
     if (ret == 0) {
@@ -5828,8 +6216,7 @@ static int _HandleMlDsaSign(whServerContext* ctx, uint16_t magic, int devId,
     if (ret == 0) {
         /* load the private key, enforcing the sign usage policy against the
          * same locked snapshot that is exported */
-        ret = _MlDsaKeyCacheExportEnforce(ctx, key_id, WH_NVM_FLAGS_USAGE_SIGN,
-                                          key);
+        ret = _MlDsaKeyLoad(ctx, devId, key_id, WH_NVM_FLAGS_USAGE_SIGN, key);
         if (ret == WH_ERROR_OK) {
             /* sign the input using appropriate FIPS 204 API */
             if (preHashType != WC_HASH_TYPE_NONE) {
@@ -5927,8 +6314,7 @@ static int _HandleMlDsaVerify(whServerContext* ctx, uint16_t magic, int devId,
     if (ret == 0) {
         /* load the public key, enforcing the verify usage policy against the
          * same locked snapshot that is exported */
-        ret = _MlDsaKeyCacheExportEnforce(ctx, key_id,
-                                          WH_NVM_FLAGS_USAGE_VERIFY, key);
+        ret = _MlDsaKeyLoad(ctx, devId, key_id, WH_NVM_FLAGS_USAGE_VERIFY, key);
         if (ret == WH_ERROR_OK) {
             /* verify the signature using appropriate FIPS 204 API */
             if (preHashType != WC_HASH_TYPE_NONE) {
@@ -6161,8 +6547,7 @@ static int _HandleMlKemEncaps(whServerContext* ctx, uint16_t magic, int devId,
         keyInited = 1;
         /* Export the key, enforcing the derive usage policy against the same
          * locked snapshot that is exported */
-        ret = _MlKemKeyCacheExportEnforce(ctx, key_id,
-                                          WH_NVM_FLAGS_USAGE_DERIVE, key);
+        ret = _MlKemKeyLoad(ctx, devId, key_id, WH_NVM_FLAGS_USAGE_DERIVE, key);
     }
 
     /* Verify the exported key matches the requested level */
@@ -6271,8 +6656,7 @@ static int _HandleMlKemDecaps(whServerContext* ctx, uint16_t magic, int devId,
         keyInited = 1;
         /* Export the key, enforcing the derive usage policy against the same
          * locked snapshot that is exported */
-        ret = _MlKemKeyCacheExportEnforce(ctx, key_id,
-                                          WH_NVM_FLAGS_USAGE_DERIVE, key);
+        ret = _MlKemKeyLoad(ctx, devId, key_id, WH_NVM_FLAGS_USAGE_DERIVE, key);
     }
 
     /* Verify the exported key matches the requested level */
@@ -7556,8 +7940,7 @@ static int _HandleMlDsaSignDma(whServerContext* ctx, uint16_t magic, int devId,
         /* Export the key, enforcing the sign usage policy against the same
          * locked snapshot that is exported. The non-DMA sign handler enforces
          * the same policy. */
-        ret = _MlDsaKeyCacheExportEnforce(ctx, key_id, WH_NVM_FLAGS_USAGE_SIGN,
-                                          key);
+        ret = _MlDsaKeyLoad(ctx, devId, key_id, WH_NVM_FLAGS_USAGE_SIGN, key);
         if (ret == 0) {
             /* Process client message buffer address */
             ret = wh_Server_DmaProcessClientAddress(
@@ -7696,8 +8079,7 @@ static int _HandleMlDsaVerifyDma(whServerContext* ctx, uint16_t magic,
     /* Export the key, enforcing the verify usage policy against the same
      * locked snapshot that is exported. The non-DMA verify handler enforces
      * the same policy. */
-    ret = _MlDsaKeyCacheExportEnforce(ctx, key_id, WH_NVM_FLAGS_USAGE_VERIFY,
-                                      key);
+    ret = _MlDsaKeyLoad(ctx, devId, key_id, WH_NVM_FLAGS_USAGE_VERIFY, key);
     if (ret == 0) {
         /* Process client signature buffer address */
         ret = wh_Server_DmaProcessClientAddress(
@@ -8022,8 +8404,7 @@ static int _HandleMlKemEncapsDma(whServerContext* ctx, uint16_t magic,
         keyInited = 1;
         /* Export the key, enforcing the derive usage policy against the same
          * locked snapshot that is exported */
-        ret = _MlKemKeyCacheExportEnforce(ctx, key_id,
-                                          WH_NVM_FLAGS_USAGE_DERIVE, key);
+        ret = _MlKemKeyLoad(ctx, devId, key_id, WH_NVM_FLAGS_USAGE_DERIVE, key);
     }
 
     /* Verify the exported key matches the requested level */
@@ -8154,8 +8535,7 @@ static int _HandleMlKemDecapsDma(whServerContext* ctx, uint16_t magic,
         keyInited = 1;
         /* Export the key, enforcing the derive usage policy against the same
          * locked snapshot that is exported */
-        ret = _MlKemKeyCacheExportEnforce(ctx, key_id,
-                                          WH_NVM_FLAGS_USAGE_DERIVE, key);
+        ret = _MlKemKeyLoad(ctx, devId, key_id, WH_NVM_FLAGS_USAGE_DERIVE, key);
     }
 
     /* Verify the exported key matches the requested level */
@@ -9612,6 +9992,7 @@ static int _HandleHmacDma(whServerContext* ctx, uint16_t magic, int devId,
     uint8_t mac[WC_MAX_DIGEST_SIZE];
     word32  macLen = sizeof(mac);
     Hmac    hmac[1];
+    whKeyId portKey = WH_KEYID_ERASED;
 
     if (inSize < sizeof(whMessageCrypto_HmacDmaRequest)) {
         return WH_ERROR_BADARGS;
@@ -9639,10 +10020,10 @@ static int _HandleHmacDma(whServerContext* ctx, uint16_t magic, int devId,
         "dma hmac hashType:%d dmaInSz:%d keySz:%d keyId:%x\n",
         (int)req.hashType, (int)req.input.sz, (int)req.keySz, req.keyId);
 
-    ret = _HmacResolveKey(ctx,
-                          (const uint8_t*)cryptoDataIn +
-                              sizeof(whMessageCrypto_HmacDmaRequest),
-                          req.keySz, req.keyId, keyBuf, &key, &keyLen);
+    ret = _HmacResolveKey(
+        ctx, devId,
+        (const uint8_t*)cryptoDataIn + sizeof(whMessageCrypto_HmacDmaRequest),
+        req.keySz, req.keyId, keyBuf, &key, &keyLen, &portKey);
 
     if (ret == WH_ERROR_OK && req.input.sz != 0) {
         ret = wh_Server_DmaProcessClientAddress(
@@ -9657,9 +10038,8 @@ static int _HandleHmacDma(whServerContext* ctx, uint16_t magic, int devId,
     }
 
     if (ret == WH_ERROR_OK) {
-        ret =
-            wc_HmacGenerate_ex(hmac, (int)req.hashType, mac, &macLen, inAddr,
-                               (word32)req.input.sz, key, keyLen, NULL, devId);
+        ret = _HmacGenerate(hmac, (int)req.hashType, mac, &macLen, inAddr,
+                            (word32)req.input.sz, key, keyLen, portKey, devId);
     }
 
     /* Each PRE that passed must have a POST, even if the MAC failed */

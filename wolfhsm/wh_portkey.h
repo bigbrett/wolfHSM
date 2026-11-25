@@ -29,7 +29,9 @@
  * the key to wolfCrypt by reference (WOLF_PRIVATE_KEY_ID) and the port's
  * crypto callback runs the operation. For a key accessed by value, the server
  * instead gets the key's bytes from the port and runs the operation as it does
- * with a keystore key.
+ * with a keystore key. The port exports them in the keystore encoding for that
+ * kind of key. That is raw bytes for a symmetric key, DER for an RSA, ECC,
+ * Ed25519, Curve25519 or ML-DSA key, and the encoded key for ML-KEM.
  *
  * The port puts its own keys in place and registers them as fixed keys with
  * wh_PortKey_RegisterFixed(), giving each an access mode: by reference, or by
@@ -207,7 +209,8 @@ int wh_PortKey_KeyRefToId(const uint8_t* ref, uint32_t refSz, whKeyId* outId);
  * @param[in] keyId Server keyId of the port key. USER is the client that
  *            may use it, or 0 to share it with all clients
  * @param[in] flags WH_NVM_FLAGS_USAGE_* the key allows
- * @param[in] len Key size in bytes, not 0
+ * @param[in] len Key size in bytes, not 0. For a by-value key, the size of
+ *            the bytes the port exports
  * @param[in] accessMode WH_PORTKEY_ACCESS_BY_REF or WH_PORTKEY_ACCESS_BY_VALUE
  * @return int WH_ERROR_OK on success, WH_ERROR_BADARGS for an unknown access
  *         mode, WH_ERROR_NOTBLANK if the key is already registered,

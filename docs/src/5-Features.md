@@ -564,17 +564,29 @@ Each layer names a port key in its own way:
 
 #### Where Port Keys Can Be Used
 
-A client uses a port key ID like any other key ID. It binds the ID to a wolfCrypt object with the algorithm's `SetKeyId` call, such as `wh_Client_AesSetKeyId()`, or passes it as the KEK of a [key wrap](#wrapped-keys) call. The following operations accept port keys:
+A client uses a port key ID like any other key ID. It binds the ID to a wolfCrypt object with the algorithm's `SetKeyId` call, such as `wh_Client_AesSetKeyId()` or `wh_Client_EccSetKeyId()`, or passes it to a call that takes a key ID, such as an HMAC, KDF or [key wrap](#wrapped-keys) call. The following operations accept port keys:
 
-| Operation | Required Usage Flags |
-|---|---|
-| AES-ECB, AES-CBC, AES-CTR and AES-GCM | `WH_NVM_FLAGS_USAGE_ENCRYPT` to encrypt, `WH_NVM_FLAGS_USAGE_DECRYPT` to decrypt |
-| AES-CMAC, one-shot or multi-step | `WH_NVM_FLAGS_USAGE_SIGN` or `WH_NVM_FLAGS_USAGE_VERIFY` |
-| Every key wrap and data wrap operation, as the KEK | `WH_NVM_FLAGS_USAGE_WRAP`. Wrap-export and unwrap-and-cache also need a [trusted KEK](#trusted-keks), so they take only fixed keys |
+| Operation | Required Usage Flags | Access Mode |
+|---|---|---|
+| AES-ECB, AES-CBC, AES-CTR and AES-GCM | `WH_NVM_FLAGS_USAGE_ENCRYPT` to encrypt, `WH_NVM_FLAGS_USAGE_DECRYPT` to decrypt | either |
+| AES-CMAC, one-shot or multi-step | `WH_NVM_FLAGS_USAGE_SIGN` or `WH_NVM_FLAGS_USAGE_VERIFY` | either |
+| HMAC | `WH_NVM_FLAGS_USAGE_SIGN` | either |
+| HKDF, as the input key, and CMAC KDF, as the salt or the secret | `WH_NVM_FLAGS_USAGE_DERIVE` | by value |
+| RSA public and private key operations | `WH_NVM_FLAGS_USAGE_ENCRYPT` to encrypt, `WH_NVM_FLAGS_USAGE_DECRYPT` to decrypt. A signature also runs with `WH_NVM_FLAGS_USAGE_SIGN`, and its verification with `WH_NVM_FLAGS_USAGE_VERIFY`. The key size needs any one of the four | either |
+| ECDSA and Ed25519 | `WH_NVM_FLAGS_USAGE_SIGN` to sign, `WH_NVM_FLAGS_USAGE_VERIFY` to verify | either |
+| ML-DSA | `WH_NVM_FLAGS_USAGE_SIGN` to sign, `WH_NVM_FLAGS_USAGE_VERIFY` to verify | either |
+| ECDH, as the private key | `WH_NVM_FLAGS_USAGE_DERIVE` | either |
+| ECDH, as the public key | `WH_NVM_FLAGS_USAGE_SIGN`, `WH_NVM_FLAGS_USAGE_VERIFY` or `WH_NVM_FLAGS_USAGE_DERIVE` | by value |
+| X25519, as either key | `WH_NVM_FLAGS_USAGE_DERIVE` | by value |
+| ML-KEM encapsulate and decapsulate | `WH_NVM_FLAGS_USAGE_DERIVE` | either |
+| ECC make public key and check key | `WH_NVM_FLAGS_USAGE_SIGN`, `WH_NVM_FLAGS_USAGE_VERIFY` or `WH_NVM_FLAGS_USAGE_DERIVE` | by value |
+| Every key wrap and data wrap operation, as the KEK | `WH_NVM_FLAGS_USAGE_WRAP`. Wrap-export and unwrap-and-cache also need a [trusted KEK](#trusted-keks), so they take only fixed keys | either |
 
-Each port documents which of these its hardware runs, and with which port keys. Every other operation refuses a port key ID with `WH_ERROR_ACCESS`.
+Each port documents which of these its hardware runs, and with which port keys. Every other operation refuses a port key ID with `WH_ERROR_ACCESS`. That includes LMS and XMSS, whose private key changes with every signature and so has to live in the keystore.
 
 An operation using a port key accessed by reference runs in the port or fails, since wolfCrypt has no copy of the key to fall back on in software. A request sent with [`WH_CRYPTO_AFFINITY_SW`](#hardware-acceleration-and-crypto-affinity) fails with `WH_ERROR_NOTFOUND`. A key accessed by value still runs then, in software, since the server exports its bytes through its own crypto device whatever the request's affinity. On a server with no crypto device, every port key fails with `WH_ERROR_NOTFOUND`.
+
+The operations marked by value run on the key's bytes, so they take only a key accessed by value. With a key accessed by reference they fail with `WH_ERROR_NOTFOUND`, as every operation does with software affinity. A client-loaded key is accessed by reference, so it can't be used in them.
 
 Assuming the port has registered an arbitrary port key ID 2 with the appropriate usage, the client code to use it looks just like any other crypto request, except the keyId has the port key flag set:
 
@@ -584,6 +596,15 @@ wh_Client_AesSetKeyId(&aes, WH_CLIENT_KEYID_MAKE_PORT(2)); /* use port key 2 */
 wc_AesSetIV(&aes, iv);
 wc_AesCbcEncrypt(&aes, cipher, plain, sizeof(plain));
 wc_AesFree(&aes);
+```
+
+An asymmetric port key works the same way. The client's key object holds no key material, only the ID:
+
+```c
+wc_ecc_init_ex(&key, NULL, WH_CLIENT_DEVID(client));
+wh_Client_EccSetKeyId(&key, WH_CLIENT_KEYID_MAKE_PORT(6)); /* use port key 6 */
+wc_ecc_sign_hash(hash, sizeof(hash), sig, &sigLen, &rng, &key);
+wc_ecc_free(&key);
 ```
 
 #### Port and Server Responsibilities
@@ -667,15 +688,17 @@ wh_PortKey_RegisterFixed(&portKey,
                          WH_PORTKEY_ACCESS_BY_VALUE);
 ```
 
-The server sends the export to its own crypto device (`whServerConfig.devId`) with the front end's lock held, so the export must not call `wh_PortKey_*` functions, and it must return a key of the registered size. The server sends it only for a by-value key, after its checks, so the port doesn't need to check the key itself. For a key that isn't available yet, it should return an error code: the server turns `WH_ERROR_NOTREADY` into `WH_ERROR_ABORTED`, since a blocking client would read it as no response yet. Server-side code, such as a custom callback that derives keys from a by-value key, can get the bytes with `wh_PortKey_Read()`, which makes the same checks first. It must never send them to a client.
+The server sends the export to its own crypto device (`whServerConfig.devId`) with the front end's lock held, so the export must not call `wh_PortKey_*` functions, and it must return a key of the registered size. The port exports the key in the form the keystore holds that kind of key in. For an encoded asymmetric key the registered size is the size of that encoding, and the encoding can hold the key pair or only the public key. The server sends the export only for a by-value key, after its checks, so the port doesn't need to check the key itself. For a key that isn't available yet, it should return an error code: the server turns `WH_ERROR_NOTREADY` into `WH_ERROR_ABORTED`, since a blocking client would read it as no response yet. Server-side code, such as a custom callback that derives keys from a by-value key, can get the bytes with `wh_PortKey_Read()`, which makes the same checks first. It must never send them to a client.
 
 ##### How The Port Runs the Operations
 
-For a key accessed by reference, the server never reads the key. It sets up the wolfCrypt object by reference instead, using wolfCrypt's `WOLF_PRIVATE_KEY_ID` feature (which exposes ID setting helper functions like `wc_AesInit_Id()` or `wc_InitCmac_Id()`). In place of a key, the object then holds a **key reference** in `aes->id` or `cmac->id`, written by `wh_PortKey_KeyIdToRef()`. The port gets the port key number back with `wh_PortKey_KeyRefToId()`. For a cryptographic operation, wolfCrypt then passes every operation on the object to the port's crypto callback, which must:
+For a key accessed by reference, the server never reads the key. It sets up the wolfCrypt object by reference instead, using wolfCrypt's `WOLF_PRIVATE_KEY_ID` feature (which exposes ID setting helper functions like `wc_AesInit_Id()`, `wc_InitCmac_Id()` or `wc_ecc_init_id()`). In place of a key, the object then holds a **key reference** in its `id` field, such as `aes->id`, `hmac->id` or an `ecc_key`'s `id`, written by `wh_PortKey_KeyIdToRef()`. The port gets the port key number back with `wh_PortKey_KeyRefToId()`. For a cryptographic operation, wolfCrypt then passes every operation on the object to the port's crypto callback, which must:
 
 - Run the operation with the port key the key reference names, when the object has one. If the reference doesn't name a key the port has, return an error such as `WC_HW_E`, never `CRYPTOCB_UNAVAILABLE`, since software has no copy of the key.
+- Check for a key reference in every operation it handles, before it uses the key object. The server's record of a port key holds its usage flags but not what kind of key it is, so a client can name any port key in any operation those flags allow: an AES key that allows `WH_NVM_FLAGS_USAGE_SIGN` for CMAC can arrive in an ECDSA request. An operation the key can't run must refuse the reference with an error.
 - Keep running state in the cryptographic object, such as `aes->reg`, `aes->tmp` and `aes->left`, or the buffer and digest of a `Cmac`, and not in the port. The server rebuilds the object for each request from the state the client sends back, so that a stream such as AES-CTR or multi-step CMAC can span requests.
-- Treat an object without a key reference, including one set up with a port key accessed by value, as an ordinary software key: run it in hardware, or return `CRYPTOCB_UNAVAILABLE` to leave it to wolfCrypt. A CMAC request with key bytes (`info->cmac.key`) is a software key whatever `cmac->idLen` holds, because wolfCrypt's one-shot `wc_AesCmacGenerate_ex()` passes the `Cmac` to the callback before initializing it.
+- Treat an object without a key reference, including one set up with a port key accessed by value, as an ordinary software key: run it in hardware, or return `CRYPTOCB_UNAVAILABLE` to leave it to wolfCrypt. A CMAC request with key bytes (`info->cmac.key`) is a software key whatever `cmac->idLen` holds, because wolfCrypt's one-shot `wc_AesCmacGenerate_ex()` passes the `Cmac` to the callback before initializing it. The same goes for an HMAC request with key bytes (`info->hmac.key`) and `wc_HmacGenerate_ex()`.
+- Know what each of its asymmetric keys is. A key object set up by reference carries no key material: an `ecc_key` has no curve, an ML-DSA key is set to the highest level in the build, and an ML-KEM key to the level the client asked for. For an RSA key the port also answers `WC_PK_TYPE_RSA_GET_SIZE`, which wolfCrypt asks for before it pads. Without an answer wolfCrypt takes the key to be 2048 bits.
 - Keep slots it uses for its own purposes, such as for running software keys in hardware, out of reach of clients by never registering them. Otherwise a request's key could overwrite a client's port key.
 
 ```c
@@ -703,6 +726,14 @@ static int Port_CryptoCb(int devId, wc_CryptoInfo* info, void* ctx)
             /* info->cmac.key != NULL: a software key. Otherwise
              * cmac->idLen != 0: run with the slot named by cmac->id */
             return Port_Cmac(info);
+        case WC_ALGO_TYPE_HMAC:
+            /* info->hmac.key != NULL: a software key. Otherwise
+             * hmac->idLen != 0: run with the key named by hmac->id */
+            return Port_Hmac(info);
+        case WC_ALGO_TYPE_PK:
+            /* The key object's idLen != 0: run info->pk.type with the key
+             * named by its id */
+            return Port_Pk(info);
         case WC_ALGO_TYPE_KEYSTORE:
             /* Export a by-value key, or load or clear a slot for a
              * client */
@@ -713,7 +744,7 @@ static int Port_CryptoCb(int devId, wc_CryptoInfo* info, void* ctx)
 }
 ```
 
-With `WOLFHSM_CFG_THREADSAFE`, the front end's lock (`whPortKeyConfig.lockConfig`) serializes the registry and the keystore requests, but crypto operations run outside it. If several server threads share the accelerator, the port must serialize access to it (see [Crypto Under Concurrency](#crypto-under-concurrency)). The mock port implements every callback described here.
+With `WOLFHSM_CFG_THREADSAFE`, the front end's lock (`whPortKeyConfig.lockConfig`) serializes the registry and the keystore requests, but crypto operations run outside it. If several server threads share the accelerator, the port must serialize access to it (see [Crypto Under Concurrency](#crypto-under-concurrency)). The mock port implements the AES, CMAC and keystore callbacks described here, and the one in `test-refactor/misc/wh_test_portkey_algos.c` the HMAC and public key ones.
 
 ##### The Server Checks Policy
 
@@ -762,7 +793,7 @@ The server then records the requesting client as the key's owner, with the sourc
 
 - **Ownership.** Until the owner clears the key, no other client can use, load or clear it, and the owner can load it again to replace its key. A key loaded with the global flag, `WH_CLIENT_KEYID_MAKE_GLOBAL(WH_CLIENT_KEYID_MAKE_PORT(n))`, is shared: any client can use it, and clear it using the global flag. This needs [global keys](#global-keys).
 - **Target key.** The client names the port key to load by its ID, which must be one the port registered as loadable. The port's documentation lists them, and `wh_Client_PortKeyGetInfo()` shows which are empty.
-- **Source key.** The source must be a keystore key the client can reach (its own, or a global key), with at least one usage flag, and at most `WOLFHSM_CFG_PORTKEY_MAX_KEY_SIZE` bytes (default 32). A `WH_NVM_FLAGS_NONEXPORTABLE` key can be loaded, since its bytes go to the port and not to a client. A `WH_NVM_FLAGS_TRUSTED` key can't, and a loaded key is never a trusted KEK. To keep a trusted KEK in a port key, the port should register it as a fixed key.
+- **Source key.** The source must be a keystore key the client can reach (its own, or a global key), with at least one usage flag, and at most `WOLFHSM_CFG_PORTKEY_MAX_KEY_SIZE` bytes (default 32). An asymmetric key counts as the size of its encoding in the keystore, which the port receives, so loading one needs a larger limit. A `WH_NVM_FLAGS_NONEXPORTABLE` key can be loaded, since its bytes go to the port and not to a client. A `WH_NVM_FLAGS_TRUSTED` key can't, and a loaded key is never a trusted KEK. To keep a trusted KEK in a port key, the port should register it as a fixed key.
 - **Lifetime.** Erasing or revoking the source key clears every port key loaded from it, but evicting it doesn't, so a client can evict the source from the cache once it is loaded. If the port fails to clear a port key, the server marks it empty anyway, so the key can't be used, and returns the port's error. If the port fails to load a key over one the owner already loaded, the server clears the port key too, since the port may have changed it.
 - **Other calls.** `wh_Client_PortKeyClearAll()` clears every key the client loaded without the global flag; neither it nor `wh_Client_PortKeyClear()` touches a fixed key. `wh_Client_PortKeyGetInfo()` describes any registered port key from its record: its size, owner and usage flags, all 0 for an empty loadable key. A key the port didn't register returns `WH_ERROR_NOTFOUND`.
 
@@ -795,6 +826,12 @@ Scenario A: A device has an accelerator that reads keys by number from an OTP ba
 Scenario B: A device has an accelerator with a bank of general purpose key slots. The port wants to reserve one of these slots for exclusive use (e.g. not client-loadable) and loads the key (or a derived key) into one of the accelerator slots to persist for the lifetime of the application. The accelerator can now select that key slot by number, via input register or command.
 
 The port registers each of these keys as a fixed key accessed by reference, so it never exports them. For scenario B, the port would also write the key into the applicable accelerator slot on startup before registration. When a client requests an operation with one of the keys, the server checks the request and passes wolfCrypt a key reference instead of key bytes. The crypto callback gets the port key number from the reference with `wh_PortKey_KeyRefToId()`, selects that key in the accelerator, and runs the operation. The key's bytes never leave the hardware, so an operation with the key either runs in the accelerator or fails.
+
+##### Example: A Signing Key the Hardware Never Releases
+
+A device has a secure element, or a public key accelerator with its own key store, that holds an ECC private key. The hardware signs with the key but never gives out its bytes.
+
+The port registers the key as a fixed key accessed by reference, with `WH_NVM_FLAGS_USAGE_SIGN`. When a client signs with it, the server checks the request and passes wolfCrypt an `ecc_key` that holds only the key reference. The crypto callback gets the port key number from the reference and has the hardware sign the hash. If clients should verify with the matching public key too, the port can register it as a second fixed key, accessed by value with `WH_NVM_FLAGS_USAGE_VERIFY`, and export its DER.
 
 ##### Example: Keys Derived in Software
 

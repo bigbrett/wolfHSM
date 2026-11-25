@@ -50,6 +50,7 @@ WH_TEST_DECL(whTest_Dma);
 WH_TEST_DECL(whTest_DmaNonCoherent);
 WH_TEST_DECL(whTest_PortKey);
 WH_TEST_DECL(whTest_PortKeyCrypto);
+WH_TEST_DECL(whTest_PortKeyAlgos);
 WH_TEST_DECL(whTest_KeystoreReqSize);
 WH_TEST_DECL(whTest_MessageNvmTranslate);
 WH_TEST_DECL(whTest_MultiClient);
@@ -134,6 +135,7 @@ const whTestCase whTestsMisc[] = {
     {"whTest_MultiClient",         whTest_MultiClient        },
     {"whTest_PortKey",             whTest_PortKey            },
     {"whTest_PortKeyCrypto",       whTest_PortKeyCrypto      },
+    {"whTest_PortKeyAlgos",        whTest_PortKeyAlgos       },
     {"whTest_Lock",                whTest_Lock               },
     {"whTest_Log",                 whTest_Log                },
     {"whTest_SheKeywrapInterop",   whTest_SheKeywrapInterop  },

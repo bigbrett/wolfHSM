@@ -79,11 +79,11 @@
  *      Default: 2000, or what WOLFHSM_CFG_COMM_DATA_LEN leaves when smaller
  *
  *  WOLFHSM_CFG_PORTKEY - If defined, clients can use port keys
- *  (WH_KEYTYPE_PORT) in AES and CMAC requests and as key wrap KEKs. The
- *  port's crypto callback runs every operation on a key accessed by reference,
- *  and exports the bytes of a key accessed by value. Requires
- *  WOLF_PRIVATE_KEY_ID and WOLF_CRYPTO_CB_KEYSTORE in the server's wolfCrypt
- *  build
+ *  (WH_KEYTYPE_PORT) in AES, CMAC, HMAC, KDF, RSA, ECC, Ed25519, Curve25519,
+ *  ML-DSA and ML-KEM requests and as key wrap KEKs. The port's crypto callback
+ *  runs every operation on a key accessed by reference, and exports the bytes
+ *  of a key accessed by value. Requires WOLF_PRIVATE_KEY_ID and
+ *  WOLF_CRYPTO_CB_KEYSTORE in the server's wolfCrypt build
  *      Default: Not defined
  *
  *  WOLFHSM_CFG_PORTKEY_MAX_KEYS - The number of port keys the port can
@@ -96,7 +96,8 @@
  *      Default: Not defined
  *
  *  WOLFHSM_CFG_PORTKEY_MAX_KEY_SIZE - The largest keystore key (in bytes)
- *  a client can load into a port key
+ *  a client can load into a port key. An asymmetric key counts as the size of
+ *  its encoding in the keystore
  *      Default: 32
  *
  *  WOLFHSM_CFG_HEXDUMP - If defined, include wh_Utils_HexDump functionality
